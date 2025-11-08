@@ -1,4 +1,3 @@
-
 services:
   orchestrator:
     build:
@@ -8,19 +7,23 @@ services:
       - "8001:8000"
     environment:
       - TELEGRAM_TOKEN=${TELEGRAM_TOKEN}
-      - SERVICE_ACCOUNT_ID=${SERVICE_ACCOUNT_ID}
-      - KEY_ID=${KEY_ID}
-      - FOLDER_ID=${FOLDER_ID}
-      - PRIVATE_KEY_PATH=/app/secrets/private_key.pem
       - ORCHESTRATOR_PORT=8000
       - FORCE_REBUILD_INDEX=${FORCE_REBUILD_INDEX:-false}
-      - YAND_EMBEDDING_MODEL_URI=${YAND_EMBEDDING_MODEL_URI}
-      - YAND_TEXT_MODEL_URI=${YAND_TEXT_MODEL_URI}
+      # Proxy API (замени Yandex)
+      - PROXYAPI_URL=${PROXYAPI_URL}
+      - PROXYAPI_KEY=${PROXYAPI_KEY}
+      - TARGET_MODEL=${TARGET_MODEL:-gpt-4.1}
+      - TARGET_EMBEDDING_MODEL=${TARGET_EMBEDDING_MODEL:-text-embedding-3-large}
+      # FAISS / Vectorstore
+      - VECTORSTORE_DIR=/app/vectorstore
+      - FAISS_INDEX_DIR=/app/faiss_index_yandex
     volumes:
       - ./orchestrator:/app
-      - ./secrets:/app/secrets:ro
-      - vectorstore_data:/app/vectorstore
+      # если больше не нужно хранить приватный ключ — не монтируй secrets
+      # - ./secrets:/app/secrets:ro
+      - ./vectorstore:/app/vectorstore
       - logs_data:/app/logs
+      - ./vectorstore_docs:/app/docs  
       - ./faiss_index_yandex:/app/faiss_index_yandex
     restart: unless-stopped
 
@@ -31,8 +34,13 @@ services:
     environment:
       - TELEGRAM_TOKEN=${TELEGRAM_TOKEN}
       - ORCHESTRATOR_URL=http://orchestrator:8000
-      - YAND_EMBEDDING_MODEL_URI=${YAND_EMBEDDING_MODEL_URI}
-      - YAND_TEXT_MODEL_URI=${YAND_TEXT_MODEL_URI}
+      # Proxy API for bot if it calls LLM directly (otherwise orchestrator handles it)
+      - PROXYAPI_URL=${PROXYAPI_URL}
+      - PROXYAPI_KEY=${PROXYAPI_KEY}
+      - TARGET_MODEL=${TARGET_MODEL:-gpt-4.1}
+      - TARGET_EMBEDDING_MODEL=${TARGET_EMBEDDING_MODEL:-text-embedding-3-large}
+      - YAND_EMBEDDING_MODEL_URI=${YAND_EMBEDDING_MODEL_URI} # опционально, можно удалить
+      - YAND_TEXT_MODEL_URI=${YAND_TEXT_MODEL_URI}           # опционально, можно удалить
     depends_on:
       - orchestrator
     restart: unless-stopped

@@ -13,12 +13,13 @@ from services.faiss.faiss import load_index
 from services.rag.incremental_rag import update_rag_incremental
 from services.orchestrator import query as orch_query_sync
 from services.moderation.moderation import pre_moderate_input
-from services.faiss.faiss import build_docs_from_s3, build_index
+from services.faiss.faiss import build_index, build_docs_from_folder
 from services.rag.rag import answer_user_query_sync
 
 # Настройка логирования
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+LOCAL_DOCS_DIR = os.getenv("LOCAL_DOCS_DIR", "").strip()
 
 class QueryRequest(BaseModel):
     user_id: int
@@ -59,13 +60,15 @@ async def lifespan(app: FastAPI):
             if incremental_success:
                 logger.info("✅ Incremental update completed")
             else:
-                logger.warning("⚠️ Incremental update failed, performing full rebuild")
-                docs = build_docs_from_s3("vedroo", "")
+                logger.info("⚠️ Incremental update failed, performing full rebuild")
+                if LOCAL_DOCS_DIR:
+                    docs = build_docs_from_folder(LOCAL_DOCS_DIR, max_chunk_chars=6000)
                 if docs:
                     build_index(docs)
         else:
             logger.info("🔄 Forced index rebuild...")
-            docs = build_docs_from_s3("vedroo", "")
+            if LOCAL_DOCS_DIR:
+                docs = build_docs_from_folder(LOCAL_DOCS_DIR, max_chunk_chars=6000)
             if docs:
                 build_index(docs)
         
@@ -131,17 +134,22 @@ async def moderate_text(text: str):
 async def build_index_endpoint(request: BuildIndexRequest, background_tasks: BackgroundTasks):
     """Построение индекса"""
     def build_task():
-        docs = build_docs_from_s3(request.bucket, request.prefix, request.max_chunk_chars)
+    # if request.bucket == "local" prefer local dir; else if env LOCAL_DOCS_DIR set and request.bucket empty use it
+        local_dir = os.getenv("LOCAL_DOCS_DIR", "").strip()
+        use_local = False
+        if request.bucket and request.bucket.lower() in ("local", "folder", "dir"):
+            use_local = True
+        elif not request.bucket and local_dir:
+            use_local = True
+
+        if use_local:
+            folder = request.prefix or local_dir
+            docs = build_docs_from_folder(folder, request.max_chunk_chars)
+
         if docs:
             success = build_index(docs)
-            return {"success": success, "docs_processed": len(docs)}
+            return {"success": bool(success), "docs_processed": len(docs)}
         return {"success": False, "reason": "No documents found"}
-    
-    if request.background:
-        background_tasks.add_task(build_task)
-        return {"status": "started", "message": "Index build started in background"}
-    else:
-        return build_task()
 
 @app.post("/rag/answer")
 async def rag_answer(request: QueryRequest):

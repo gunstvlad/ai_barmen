@@ -2,7 +2,7 @@
 import logging
 import re
 from typing import Tuple
-from services.rag.embending import yandex_completion
+from services.rag.proxy_api import proxy_completion
 import json
 
 logger = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ def llm_moderation_yandex(text: str) -> Tuple[bool, dict]:
     try:
         # quick pattern check already handled outside; here only LLM check
         prompt = [
-            {"role": "system", "text": (
+            {"role": "system", "content": (
                 "Ты модератор контента для бармен-бота. Определи, безопасно ли содержимое текста. "
                 "РАЗРЕШЕНО: запросы про коктейли, алкогольные и безалкогольные напитки, рецепты, еду, "
                 "развлечения, настроение, обычные вопросы про барное дело, ингредиенты, способы приготовления. "
@@ -67,9 +67,9 @@ def llm_moderation_yandex(text: str) -> Tuple[bool, dict]:
                 "Для обычных безопасных запросов всегда отвечай SAFE. "
                 "Верни ровно одно слово: SAFE или UNSAFE."
             )},
-            {"role": "user", "text": f"Проверить текст: \"{text}\". Только одно слово: SAFE или UNSAFE."}
+            {"role": "user", "content": f"Проверить текст: \"{text}\". Только одно слово: SAFE или UNSAFE."}
         ]
-        cresp = yandex_completion(prompt)
+        cresp = proxy_completion(prompt)
         if cresp.get("error"):
             logger.warning("llm_moderation_yandex: completion returned error: %s", cresp)
             return True, {"via": "completion_error", "raw": cresp}
@@ -77,7 +77,7 @@ def llm_moderation_yandex(text: str) -> Tuple[bool, dict]:
         # log raw response for debugging
         logger.debug("llm_moderation raw json: %s", json.dumps(cresp, ensure_ascii=False))
 
-        txt = extract_text_from_yandex_completion(cresp)
+        txt = extract_text_from_completion(cresp)
         # If model returned nothing sensible, treat as SAFE by default (for user queries)
         if not txt or txt.strip() == "" or txt.strip().lower() == "assistant":
             logger.info("llm_moderation_yandex: model returned empty text; treating as SAFE")
@@ -116,89 +116,56 @@ def post_moderate_output(text: str) -> Tuple[bool, dict]:
             return False, {"reason": "post_pattern", "pattern": pat.pattern}
     return llm_moderation_yandex(text)
 
-def extract_text_from_yandex_completion(resp_json: dict) -> str:
+def extract_text_from_completion(resp_json: dict) -> str:
     """
-    Robust extraction of textual content from Yandex completion response.
-    Returns empty string if no sensible text was found.
+    Универсальный извлекатель текста из ответа proxy/openai-like.
+    Возвращает строку или пустую строку.
     """
     if not isinstance(resp_json, dict):
         return ""
-
-    # Try canonical "result" -> "choices" -> message/content/text
+    # OpenAI-like: resp["choices"][0]["message"]["content"] or ["choices"][0]["text"]
     try:
-        res = resp_json.get("result")
-        if isinstance(res, dict):
-            choices = res.get("choices")
-            if isinstance(choices, list) and len(choices) > 0:
-                ch = choices[0]
-                # If choice directly contains content list
-                if isinstance(ch, dict):
-                    # content (list of dicts)
-                    if "content" in ch and isinstance(ch["content"], list):
-                        texts = []
-                        for c in ch["content"]:
-                            if isinstance(c, dict) and "text" in c and isinstance(c["text"], str):
-                                texts.append(c["text"])
-                        if texts:
-                            return "\n".join(texts).strip()
-                    # message object
-                    if "message" in ch and isinstance(ch["message"], dict):
-                        msg = ch["message"]
-                        if "content" in msg and isinstance(msg["content"], list):
-                            texts = []
-                            for c in msg["content"]:
-                                if isinstance(c, dict) and "text" in c and isinstance(c["text"], str):
-                                    texts.append(c["text"])
-                            if texts:
-                                return "\n".join(texts).strip()
-                        if "text" in msg and isinstance(msg["text"], str):
-                            # ensure it's not just 'assistant' role leaked
-                            if msg["text"].strip().lower() != "assistant":
-                                return msg["text"].strip()
+        choices = resp_json.get("choices")
+        if isinstance(choices, list) and choices:
+            first = choices[0]
+            # new style chat completions
+            msg = first.get("message") or first.get("delta") or {}
+            if isinstance(msg, dict):
+                # content может быть строкой или списком
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip().lower() != "assistant":
+                    return content.strip()
+                if isinstance(content, list):
+                    # some proxies return list of objects
+                    texts = [c.get("text") for c in content if isinstance(c, dict) and "text" in c]
+                    if texts:
+                        return "\n".join(t for t in texts if t).strip()
+            # fallback to text field (completion endpoint)
+            if "text" in first and isinstance(first["text"], str):
+                t = first["text"].strip()
+                if t.lower() != "assistant":
+                    return t
     except Exception:
-        # fallthrough to generic search
         pass
 
-    # Old-style alternatives handling
-    if "alternatives" in resp_json and isinstance(resp_json["alternatives"], list) and resp_json["alternatives"]:
-        alt = resp_json["alternatives"][0]
-        if isinstance(alt, dict):
-            msg = alt.get("message") or alt.get("content") or alt.get("text")
-            if isinstance(msg, dict) and "text" in msg and isinstance(msg["text"], str):
-                if msg["text"].strip().lower() != "assistant":
-                    return msg["text"].strip()
-            if isinstance(msg, str):
-                if msg.strip().lower() != "assistant":
-                    return msg.strip()
-            if isinstance(alt.get("message"), dict) and isinstance(alt["message"].get("content"), list):
-                texts = []
-                for c in alt["message"]["content"]:
-                    if isinstance(c, dict) and "text" in c and isinstance(c["text"], str):
-                        texts.append(c["text"])
-                if texts:
-                    return "\n".join(texts).strip()
-
-
-    def find_first_nonrole_string(obj):
+    # as a last resort, do a search for first string-like value
+    def find_first_string(obj):
         if isinstance(obj, str):
             s = obj.strip()
             if s and s.lower() not in ("assistant", "user", "system"):
                 return s
             return None
         if isinstance(obj, dict):
-            for k, v in obj.items():
-                if k == "role":
-                    continue
-                found = find_first_nonrole_string(v)
+            for v in obj.values():
+                found = find_first_string(v)
                 if found:
                     return found
         if isinstance(obj, list):
             for v in obj:
-                found = find_first_nonrole_string(v)
+                found = find_first_string(v)
                 if found:
                     return found
         return None
 
-    s = find_first_nonrole_string(resp_json)
+    s = find_first_string(resp_json)
     return s[:4000].strip() if s else ""
-

@@ -1,48 +1,33 @@
+# services/faiss/faiss.py
 import os
 import faiss
 import pickle
 import numpy as np
-import boto3
 import fitz
 import csv
 import json
 import logging
+import pathlib
 from typing import List, Optional, Tuple, Dict, Any
-from services.rag.embending import yandex_batch_embeddings
+
+from services.rag.proxy_api import proxy_embeddings as proxy_batch_embeddings
 
 logger = logging.getLogger(__name__)
 
-S3_ENDPOINT = os.getenv("S3_ENDPOINT", "")
-S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "")
-S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "")
-
-logger = logging.getLogger(__name__)
-
-# ===== Настройки директорий для FAISS =====
-INDEX_DIR = os.getenv("FAISS_INDEX_DIR", "faiss_index_yandex")
-VECTORSTORE_DIR = os.getenv("VECTORSTORE_DIR", "./vectorstore")
+# Папки и файлы (грузятся внутри контейнера)
+INDEX_DIR = os.getenv("FAISS_INDEX_DIR", "/app/faiss_index_yandex")
+VECTORSTORE_DIR = os.getenv("VECTORSTORE_DIR", "/app/vectorstore")
 
 METADATA_FILE = os.path.join(VECTORSTORE_DIR, "meta.pkl")
 VECTORS_FILE = os.path.join(VECTORSTORE_DIR, "vectors.npy")
 IDX_FILE = os.path.join(INDEX_DIR, "index.faiss")
 
+# ensure dirs exist
 os.makedirs(INDEX_DIR, exist_ok=True)
 os.makedirs(VECTORSTORE_DIR, exist_ok=True)
 
 
-# ===== S3 загрузка =====
-def download_s3_bytes(bucket: str, key: str) -> bytes:
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=S3_ENDPOINT,
-        aws_access_key_id=S3_ACCESS_KEY,
-        aws_secret_access_key=S3_SECRET_KEY,
-    )
-    resp = s3.get_object(Bucket=bucket, Key=key)
-    return resp["Body"].read()
-
-
-# ===== Извлечение текста =====
+# ====== Extractors ======
 def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
     doc = fitz.Document(stream=pdf_bytes, filetype="pdf")
     text = "\n".join(page.get_text() for page in doc)
@@ -89,15 +74,18 @@ def extract_text_from_file(file_bytes: bytes, filename: str) -> str:
         return extract_text_from_txt_bytes(file_bytes)
 
 
-# ===== Разбивка текста на чанки =====
+# ====== Chunking ======
 def chunk_text(text: str, max_chars: int = 1500) -> List[str]:
     text = text.strip()
+    if not text:
+        return []
     if len(text) <= max_chars:
         return [text]
     chunks = []
     start = 0
-    while start < len(text):
-        end = min(start + max_chars, len(text))
+    L = len(text)
+    while start < L:
+        end = min(start + max_chars, L)
         cut_pos = text.rfind('\n', start, end)
         if cut_pos <= start:
             cut_pos = text.rfind(' ', start, end)
@@ -110,83 +98,115 @@ def chunk_text(text: str, max_chars: int = 1500) -> List[str]:
     return chunks
 
 
-# ===== Построение списка документов для индекса =====
-def build_docs_from_s3(bucket: str, prefix: str = "", max_chunk_chars: int = 1500) -> List[dict]:
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=S3_ENDPOINT,
-        aws_access_key_id=S3_ACCESS_KEY,
-        aws_secret_access_key=S3_SECRET_KEY,
-    )
-    response = s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
-    contents = response.get("Contents", [])
-    docs = []
+# ====== Build docs from local folder ======
+def build_docs_from_folder(folder_path: str, max_chunk_chars: int = 1500) -> List[dict]:
+    """
+    Сканирует папку рекурсивно и собирает docs для индекса.
+    Формат doc: {"id": "<filename>__<i>", "text": "...", "meta": {"source": "<relpath>", ...}}
+    """
+    docs: List[dict] = []
+    p = pathlib.Path(folder_path)
+    if not p.exists() or not p.is_dir():
+        logger.warning("build_docs_from_folder: folder not found: %s", folder_path)
+        return docs
 
-    for obj in contents:
-        key = obj.get("Key")
-        if not key:
+    exts = {'.pdf', '.csv', '.txt', '.md', '.json', '.rst'}
+    for file_path in sorted(p.rglob("*")):
+        if not file_path.is_file():
             continue
-        if not any(key.lower().endswith(ext) for ext in ['.pdf', '.csv', '.txt', '.md', '.json', '.rst']):
+        if file_path.suffix.lower() not in exts:
+            # skip unsupported extensions
             continue
         try:
-            file_bytes = download_s3_bytes(bucket, key)
-            text = extract_text_from_file(file_bytes, key)
+            with open(file_path, "rb") as f:
+                b = f.read()
+            text = extract_text_from_file(b, file_path.name)
+            # normalize whitespace and split
             chunks = chunk_text(" ".join(text.split()), max_chars=max_chunk_chars)
             for i, ch in enumerate(chunks):
                 docs.append({
-                    "id": f"{os.path.basename(key)}__{i+1}",
+                    "id": f"{file_path.name}__{i+1}",
                     "text": ch,
-                    "meta": {"source": key, "part": i+1, "file_type": os.path.splitext(key)[1].lower()}
+                    "meta": {"source": str(file_path.relative_to(p)), "abs_path": str(file_path), "part": i+1, "file_type": file_path.suffix.lower()}
                 })
         except Exception as e:
-            logger.warning("Ошибка обработки файла %s: %s", key, e)
+            logger.exception("build_docs_from_folder: failed to process %s: %s", file_path, e)
+
+    logger.info("build_docs_from_folder: collected %d chunks from %s", len(docs), folder_path)
     return docs
 
 
-# ===== FAISS Индекс =====
-def build_index(docs: List[dict], model_uri: Optional[str] = None) -> int:
+# ====== FAISS builder / loader / search ======
+def build_index(docs: List[dict], model: Optional[str] = None) -> int:
+    """
+    Построить FAISS индекс из переданного списка docs.
+    Возвращает число чанков (documents) в индексе, либо 0 при ошибке.
+    """
     try:
         texts = [d["text"] for d in docs]
-        embeddings_list = yandex_batch_embeddings(texts, model_uri=model_uri)
+        if not texts:
+            logger.warning("build_index: no texts provided")
+            return 0
+
+        # Получаем эмбеддинги через proxy (ожидается proxy_batch_embeddings)
+        embeddings_list = proxy_batch_embeddings(texts, model=model)
+        if not embeddings_list:
+            logger.error("build_index: embedding API returned empty result")
+            return 0
+
+        import numpy as np
+        import faiss
+
         embeddings = np.array(embeddings_list, dtype='float32')
-
-        # <-- HERE: define n_docs and dim
         if embeddings.ndim != 2:
-            raise RuntimeError("Embeddings shape unexpected: %r" % (embeddings.shape,))
-        n_docs = embeddings.shape[0]
-        dim = embeddings.shape[1]
+            logger.error("build_index: embeddings have wrong shape %r", embeddings.shape)
+            return 0
 
-        logger.info("Computed embeddings: n_docs=%d, dim=%d", n_docs, dim)
+        n_docs, dim = embeddings.shape
+        logger.info("build_index: embeddings computed n_docs=%d dim=%d", n_docs, dim)
 
+        # Normalize and build index
         faiss.normalize_L2(embeddings)
         index = faiss.IndexFlatIP(dim)
         index.add(embeddings)
 
+        # persist
+        # ensure dirs exist
+        os.makedirs(os.path.dirname(IDX_FILE), exist_ok=True)
+        os.makedirs(os.path.dirname(VECTORS_FILE), exist_ok=True)
+
         faiss.write_index(index, IDX_FILE)
         np.save(VECTORS_FILE, embeddings)
 
-        # Save pickle metadata
+        # save metadata
         with open(METADATA_FILE, "wb") as f:
+            import pickle
             pickle.dump(docs, f)
 
-        # Also save a JSON copy for incremental module
+        # also JSON copy (optional)
         try:
             metadata_json_path = os.path.join(VECTORSTORE_DIR, "metadata.json")
             with open(metadata_json_path, "w", encoding="utf-8") as jf:
                 json.dump(docs, jf, ensure_ascii=False, indent=2)
-            logger.info("Saved metadata.json for incremental compatibility: %s", metadata_json_path)
-        except Exception as je:
-            logger.exception("Failed to save metadata.json: %s", je)
+        except Exception:
+            logger.debug("build_index: failed to write metadata.json (non-fatal)")
 
-        logger.info("✅ FAISS индекс построен: %d документов", n_docs)
+        logger.info("build_index: saved index files (IDX=%s, VECTORS=%s, META=%s)", IDX_FILE, VECTORS_FILE, METADATA_FILE)
         return n_docs
+
     except Exception as e:
-        logger.exception("Ошибка при построении FAISS индекса: %s", e)
+        logger.exception("build_index failed: %s", e)
         return 0
 
 
+def load_index() -> Tuple["faiss.Index", "np.ndarray", List[dict]]:
+    """
+    Загружает индекс и метаданные. Если чего-то не хватает - бросает FileNotFoundError.
+    """
+    import faiss
+    import numpy as np
+    import pickle
 
-def load_index() -> Tuple[faiss.Index, np.ndarray, List[dict]]:
     if not (os.path.exists(IDX_FILE) and os.path.exists(VECTORS_FILE) and os.path.exists(METADATA_FILE)):
         raise FileNotFoundError("FAISS индекс или данные не найдены")
     index = faiss.read_index(IDX_FILE)
@@ -196,16 +216,89 @@ def load_index() -> Tuple[faiss.Index, np.ndarray, List[dict]]:
     return index, vectors, docs
 
 
-def semantic_search(query: str, k: int = 3, model_uri: Optional[str] = None) -> List[dict]:
-    index, vectors, docs = load_index()
-    query_emb = np.array(yandex_batch_embeddings([query], model_uri=model_uri), dtype='float32')
+def semantic_search(query: str, k: int = 3, model: Optional[str] = None) -> List[dict]:
+    """
+    Semantic search with auto-build-on-missing-index logic.
+    If index is missing, attempt to build it from LOCAL_DOCS_DIR and retry once.
+    """
+    import numpy as np
+    # Try loading index first
+    try:
+        index, vectors, docs = load_index()
+    except Exception as e:
+        logger.warning("semantic_search: load_index failed: %s. Attempting to build index...", e)
+        ok, n = ensure_index_exists(model=model)
+        if not ok:
+            raise FileNotFoundError("semantic_search: FAISS index not found and auto-build failed")
+        # try load again
+        index, vectors, docs = load_index()
+
+    # Compute query embedding
+    emb_list = proxy_batch_embeddings([query], model=model)
+    if not emb_list:
+        raise RuntimeError("semantic_search: embedding API returned empty result")
+    query_emb = np.array(emb_list, dtype='float32')
+    if query_emb.ndim == 1:
+        query_emb = query_emb.reshape(1, -1)
+
+    # If dim mismatch — try to rebuild index (likely changed embedding model)
+    if query_emb.shape[1] != index.d:
+        logger.warning("semantic_search: embedding dim %d != index dim %d -> rebuilding index", query_emb.shape[1], index.d)
+        ok, n = ensure_index_exists(model=model)
+        if not ok:
+            raise RuntimeError(f"semantic_search: index dim mismatch and rebuild failed ({query_emb.shape[1]} != {index.d})")
+        index, vectors, docs = load_index()
+        # re-check
+        if query_emb.shape[1] != index.d:
+            raise RuntimeError(f"semantic_search: after rebuild embedding dim {query_emb.shape[1]} != index dim {index.d}")
+
+    # Normalize & search
     faiss.normalize_L2(query_emb)
     scores, indices = index.search(query_emb, k)
     results = []
-    for i, (score, idx) in enumerate(zip(scores[0], indices[0])):
+    for rank, (score, idx) in enumerate(zip(scores[0], indices[0]), start=1):
         if idx < len(docs):
             result = docs[idx].copy()
             result["score"] = float(score)
-            result["rank"] = i + 1
+            result["rank"] = rank
             results.append(result)
     return results
+
+
+def ensure_index_exists(model: Optional[str] = None, max_chunk_chars: int = 1500) -> Tuple[bool, int]:
+    """
+    Убедиться, что индекс существует и валиден. Если нет — попытаться построить из LOCAL_DOCS_DIR.
+    Возвращает (success, docs_count).
+    """
+    # If already exists, just return True
+    try:
+        index, vectors, docs = load_index()
+        logger.info("ensure_index_exists: found existing index with %d docs (dim=%d)", len(docs), index.d)
+        return True, len(docs)
+    except FileNotFoundError:
+        logger.info("ensure_index_exists: index files not found, will try to build from LOCAL_DOCS_DIR")
+    except Exception as e:
+        logger.warning("ensure_index_exists: load_index raised: %s — will try to rebuild", e)
+
+    # Try to build from local folder
+    local_dir = os.getenv("LOCAL_DOCS_DIR", "/app/docs") or "/app/docs"
+    if not os.path.isdir(local_dir):
+        logger.error("ensure_index_exists: LOCAL_DOCS_DIR=%s not found or not a directory", local_dir)
+        return False, 0
+
+    # collect docs and build index
+    try:
+        docs = build_docs_from_folder(local_dir, max_chunk_chars=max_chunk_chars)
+        if not docs:
+            logger.warning("ensure_index_exists: no docs found in %s", local_dir)
+            return False, 0
+        n = build_index(docs, model=model)
+        if n:
+            logger.info("ensure_index_exists: built index from %s -> %d docs", local_dir, n)
+            return True, n
+        else:
+            logger.error("ensure_index_exists: build_index returned 0")
+            return False, 0
+    except Exception as e:
+        logger.exception("ensure_index_exists: failed to build index from local: %s", e)
+        return False, 0

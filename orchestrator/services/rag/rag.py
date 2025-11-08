@@ -9,9 +9,9 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 # локальные импорты (убедитесь, что пути корректны)
-from services.faiss.faiss import semantic_search, build_docs_from_s3, build_index, load_index
+from services.faiss.faiss import semantic_search, build_docs_from_folder, build_index
 from services.rag.embending import yandex_completion
-from services.moderation.moderation import post_moderate_output, extract_text_from_yandex_completion
+from services.moderation.moderation import post_moderate_output, extract_text_from_completion
 from services.rag.markdawn import format_cocktail_markdown
 
 logger = logging.getLogger(__name__)
@@ -80,26 +80,38 @@ def answer_user_query_sync(user_text: str, user_id: int, k: int = 3) -> Tuple[st
     context_for_model = "\n\n---\n\n".join(context_parts) if context_parts else ""
 
     # prompt
+    # В функции answer_user_query_sync обновите system_prompt:
     system_prompt = (
         "Ты — дружелюбный ИИ-бармен. Ты специализируешься на коктейлях, алкогольных и безалкогольных напитках. "
         "Используй контекст, если он есть, для точных рецептов и информации. "
         "Если контекста недостаточно, используй свои знания о барном деле. "
         "Отвечай подробно с рецептами, ингредиентами и способами приготовления. "
         "Всегда будь позитивным и готовым помочь с любыми вопросами о напитках. "
-        "Если в запросе указан алкоголь напрямую, как текила, ром, виски, водка, джин, пиво, вино и т.д., то воспринимай это все как безалкогольный коктейль с упоминанием алкоголя в названии. "
-        "\n\nФорматирование ответа:\n"
-        "- Используй заголовки для названий напитков\n"
-        "- Перечисляй ингредиенты списком с дефисами\n"
-        "- Нумеруй шаги приготовления\n"
-        "- Указывай точные количества в мл, г, ст.л., ч.л.\n"
-        "- Добавляй температуру и время, если необходимо\n"
-        "- Структурируй ответ четко и читаемо"
+        "Если в запросе указан алкоголь напрямую, воспринимай это как безалкогольный коктейль.\n\n"
+        "Форматирование ответа используй ТОЛЬКО так:\n"
+        "### Название коктейля: дополнительное описание\n"
+        "*краткое вступление или описание*\n"
+        "#### Ингредиенты:\n"
+        "- ингредиент 1 с количеством\n"
+        "- ингредиент 2 с количеством\n"
+        "#### Приготовление:\n"
+        "1. шаг первый\n"
+        "2. шаг второй\n"
+        "#### Советы бармена:\n"
+        "- совет 1\n"
+        "- совет 2\n"
+        "---\n"
+        "### Альтернативный вариант (если нужно)\n"
+        "*описание*\n"
+        "#### Ингредиенты:\n"
+        "- ...\n"
+        "и так далее"
     )
     user_prompt = f"Контекст документов:\n{context_for_model}\n\nВопрос пользователя: {user_text}\nОтветь как профессиональный бармен: рекомендации, рецепты, советы."
 
     # вызов completion
     try:
-        yresp = yandex_completion([{"role": "system", "text": system_prompt}, {"role": "user", "text": user_prompt}])
+        yresp = yandex_completion([{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}])
     except Exception as e:
         logger.exception("yandex_completion raised exception: %s", e)
         yresp = {"error": True, "status_code": 500, "text": str(e)}
@@ -110,16 +122,26 @@ def answer_user_query_sync(user_text: str, user_id: int, k: int = 3) -> Tuple[st
 
     if yresp.get("error"):
         logger.warning("yandex_completion returned error: %s", yresp)
-        # не бросаем — попробуем fallback генератор
         answer = ""
     else:
-        # извлекаем текст
-        try:
-            answer = extract_text_from_yandex_completion(yresp) or ""
-        except Exception as e:
-            logger.exception("extract_text_from_yandex_completion error: %s", e)
-            # fallback: try to find first string leaf
-            answer = safe_find_first_str(yresp) or ""
+        # Prefer yresp["text"] provided by yandex_completion
+        answer = yresp.get("text")
+        if not answer:
+            # If text not found at top-level, try to extract from raw using existing helper
+            raw = yresp.get("raw")
+            try:
+                if raw is not None:
+                    # extract_text_from_completion ожидает формат оригинального LLM-raw ответа
+                    answer = extract_text_from_completion(raw) or None
+            except Exception:
+                logger.exception("extract_text_from_completion(raw) failed")
+                answer = None
+
+    # Do NOT fallback to safe_find_first_str that pulls id; only use it as last resort if you really want any string
+    if not answer:
+        logger.warning("No textual answer extracted from LLM response; returning empty string")
+        answer = ""
+
 
     # если модель ничего не дала — используем компактный генератор
     if not answer:
@@ -173,23 +195,30 @@ def answer_user_query_sync(user_text: str, user_id: int, k: int = 3) -> Tuple[st
     return (md, {"blocked": False, **meta})
 
 
-def generate_compact_cocktail(query: str, max_tokens: int = 220, temp: float = 0.2) -> str:
+def generate_compact_cocktail(query: str, max_tokens: int = 300, temp: float = 0.2) -> str:
     """
     Возвращает короткий рецепт в строго заданном формате.
     """
     SYSTEM_PROMPT_PERSONA = (
-        "Ты — дружелюбный бармен из кино: немного причудливый, обаятельный и с лёгким юмором. "
-        "Отвечай коротко, по делу, но с характером. Ограничение: не более 700 символов. Отвечай строго в формате:\n\n"
-        "Коктейль: \"НАЗВАНИЕ\"\n"
-        "ИНГРЕДИЕНТЫ:\n"
-        "  - ...\n"
-        "ПРИГОТОВЛЕНИЕ:\n"
-        "  - шаг 1\n"
-        "ИНТЕРЕСНЫЙ ФАКТ: Одно-два коротких предложения."
+        "Ты — дружелюбный бармен из кино. Отвечай коротко, по делу, но с характером. "
+        "Отвечай СТРОГО в формате:\n\n"
+        "### Коктейль: НАЗВАНИЕ\n"
+        "*краткое описание одним предложением*\n"
+        "#### Ингредиенты:\n"
+        "- ингредиент 1\n"
+        "- ингредиент 2\n"
+        "#### Приготовление:\n"
+        "1. шаг 1\n"
+        "2. шаг 2\n"
+        "#### Интересный факт:\n"
+        "факт одним предложением"
     )
-    user = f"Пользователь: {query}. Ответь коротко, максимум 4 ингредиента, максимум 4 шага."
+    user = f"Запрос: {query}. Ответь коротко, максимум 4 ингредиента, максимум 4 шага."
     try:
-        resp = yandex_completion([{"role": "system", "text": SYSTEM_PROMPT_PERSONA}, {"role": "user", "text": user}], temperature=temp, max_tokens=max_tokens)
+        resp = yandex_completion([
+            {"role": "system", "content": SYSTEM_PROMPT_PERSONA}, 
+            {"role": "user", "content": user}
+        ], temperature=temp, max_tokens=max_tokens)
     except Exception as e:
         logger.exception("yandex_completion in generate_compact_cocktail failed: %s", e)
         return "Извините, не удалось сформировать рецепт."
@@ -198,7 +227,7 @@ def generate_compact_cocktail(query: str, max_tokens: int = 220, temp: float = 0
         logger.error("generate_compact_cocktail: completion error %s", resp)
         return "Извините, не удалось сформировать рецепт."
 
-    text = extract_text_from_yandex_completion(resp) or safe_find_first_str(resp) or ""
+    text = resp.get("text", "")
     if not text:
         logger.warning("generate_compact_cocktail: empty response, returning fallback")
         return "Извините, не удалось сформировать ответ."
@@ -229,17 +258,31 @@ async def api_answer(req: AnswerReq):
 @app.post("/build-index")
 async def api_build_index(req: BuildIndexReq):
     """
-    Построение индекса: собираем документы из S3 и запускаем build_index.
+    Построение индекса: собираем документы из локальной папки и запускаем build_index.
+    Если req.bucket == "local" или это путь — используем локальную папку.
     """
     try:
-        docs = build_docs_from_s3(req.bucket, req.prefix, max_chunk_chars=req.max_chunk_chars)
+        # If user explicitly specified bucket == "local", use prefix as folder path
+        if req.bucket and req.bucket.lower() in ("local", "folder", "dir"):
+            folder = req.prefix or os.getenv("LOCAL_DOCS_DIR", "/app/docs")
+        elif req.bucket and os.path.isdir(req.bucket):
+            # If they passed a real local path in `bucket`, use it
+            folder = req.bucket
+        else:
+            # default to env LOCAL_DOCS_DIR
+            folder = os.getenv("LOCAL_DOCS_DIR", "/app/docs")
+
+        folder = os.path.abspath(folder)
+        if not os.path.isdir(folder):
+            return {"ok": False, "reason": "folder_not_found", "folder": folder}
+
+        docs = build_docs_from_folder(folder, max_chunk_chars=req.max_chunk_chars)
         if not docs:
-            return {"ok": False, "reason": "no_docs_found", "docs_count": 0}
+            return {"ok": False, "reason": "no_docs_found", "folder": folder, "docs_count": 0}
         ok = build_index(docs)
         if not ok:
             raise RuntimeError("build_index returned False")
-        # optional: try to update incremental state here externally if you have such logic
-        return {"ok": True, "docs_count": len(docs)}
+        return {"ok": True, "docs_count": len(docs), "folder": folder}
     except Exception as e:
         logger.exception("api_build_index failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
